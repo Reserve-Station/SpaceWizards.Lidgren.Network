@@ -18,6 +18,7 @@ USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 */
 using System;
+using System.Collections.Generic;
 using System.Net;
 using System.Net.Sockets;
 
@@ -63,6 +64,8 @@ namespace Lidgren.Network
 
 		internal bool m_acceptIncomingConnections;
 		internal int m_maximumConnections;
+		internal int m_maximumPendingHandshakesPerAddress;
+		internal HashSet<IPAddress> m_maximumConnectionsPerAddressExemptAddresses;
 		internal int m_defaultOutgoingMessageCapacity;
 		internal float m_pingInterval;
 		internal bool m_useMessageRecycling;
@@ -132,6 +135,8 @@ namespace Lidgren.Network
 			m_maximumBytesPerHeartbeat = 4 * 1024 * 1024;
 			m_acceptIncomingConnections = false;
 			m_maximumConnections = 32;
+			m_maximumPendingHandshakesPerAddress = 8;
+			m_maximumConnectionsPerAddressExemptAddresses = new HashSet<IPAddress>();
 			m_defaultOutgoingMessageCapacity = 16;
 			m_pingInterval = 4.0f;
 			m_connectionTimeout = 25.0f;
@@ -214,6 +219,14 @@ namespace Lidgren.Network
 			return !((m_disabledTypes & type) == type);
 		}
 
+		internal static IPAddress NormalizeAddressForConnectionLimit(IPAddress address)
+		{
+			if (address.IsIPv4MappedToIPv6)
+				return address.MapToIPv4();
+
+			return address;
+		}
+
 		/// <summary>
 		/// Gets or sets the behaviour of unreliable sends above MTU
 		/// </summary>
@@ -257,9 +270,80 @@ namespace Lidgren.Network
 		public int MaximumIpConnections = 8;
 
 		/// <summary>
+		/// Gets or sets the maximum amount of incoming connections this peer accepts from a single IP address.
+		/// Set to 0 to disable the per-address cap. Cannot be changed once NetPeer is initialized.
+		/// </summary>
+		public int MaximumConnectionsPerAddress
+		{
+			get { return MaximumIpConnections; }
+			set
+			{
+				if (m_isLocked)
+					throw new NetException(c_isLockedMessage);
+				if (value < 0)
+					throw new NetException("MaximumConnectionsPerAddress must be non-negative");
+				MaximumIpConnections = value;
+			}
+		}
+
+		/// <summary>
+		/// Gets or sets addresses exempt from <see cref="MaximumConnectionsPerAddress"/>.
+		/// Cannot be changed once NetPeer is initialized.
+		/// </summary>
+		public IEnumerable<IPAddress> MaximumConnectionsPerAddressExemptAddresses
+		{
+			get { return new List<IPAddress>(m_maximumConnectionsPerAddressExemptAddresses); }
+			set
+			{
+				if (m_isLocked)
+					throw new NetException(c_isLockedMessage);
+
+				m_maximumConnectionsPerAddressExemptAddresses.Clear();
+				foreach (var address in value)
+				{
+					m_maximumConnectionsPerAddressExemptAddresses.Add(NormalizeAddressForConnectionLimit(address));
+				}
+			}
+		}
+
+		/// <summary>
+		/// Gets or sets the maximum amount of pending incoming handshakes this peer accepts from a single IP address.
+		/// Set to 0 to disable the per-address cap. Cannot be changed once NetPeer is initialized.
+		/// </summary>
+		public int MaximumPendingHandshakesPerAddress
+		{
+			get { return m_maximumPendingHandshakesPerAddress; }
+			set
+			{
+				if (m_isLocked)
+					throw new NetException(c_isLockedMessage);
+				if (value < 0)
+					throw new NetException("MaximumPendingHandshakesPerAddress must be non-negative");
+				m_maximumPendingHandshakesPerAddress = value;
+			}
+		}
+
+		/// <summary>
 		/// The maximum number of times a single IP address is allowed to try connect, within the window of <see cref="RapidConnectionWindow"/>.
 		/// </summary>
 		public int MaximumRapidConnections = 3;
+
+		/// <summary>
+		/// Gets or sets how many incoming connection handshakes can be started from one IP address per rate-limit window.
+		/// Set to 0 to disable the per-address rate limit. Cannot be changed once NetPeer is initialized.
+		/// </summary>
+		public int HandshakeRateLimitCount
+		{
+			get { return MaximumRapidConnections; }
+			set
+			{
+				if (m_isLocked)
+					throw new NetException(c_isLockedMessage);
+				if (value < 0)
+					throw new NetException("HandshakeRateLimitCount must be non-negative");
+				MaximumRapidConnections = value;
+			}
+		}
 
 		/// <summary>
 		/// Should we send a disconnect reason when the limit is hit.
@@ -275,6 +359,23 @@ namespace Lidgren.Network
         /// How many seconds until connection count decays for <see cref="MaximumRapidConnections"/>.
         /// </summary>
 		public double RapidConnectionWindow = 30.0;
+
+		/// <summary>
+		/// Gets or sets the per-address incoming connection handshake rate-limit window in seconds.
+		/// Cannot be changed once NetPeer is initialized.
+		/// </summary>
+		public float HandshakeRateLimitWindow
+		{
+			get { return (float) RapidConnectionWindow; }
+			set
+			{
+				if (m_isLocked)
+					throw new NetException(c_isLockedMessage);
+				if (value < 0.0f)
+					throw new NetException("HandshakeRateLimitWindow must be non-negative");
+				RapidConnectionWindow = value;
+			}
+		}
 
 		/// <summary>
 		/// How many connections are "forgotten" every <see cref="RapidConnectionWindow"/> seconds.
@@ -746,6 +847,7 @@ namespace Lidgren.Network
 		{
 			NetPeerConfiguration retval = (NetPeerConfiguration)this.MemberwiseClone();
 			retval.m_isLocked = false;
+			retval.m_maximumConnectionsPerAddressExemptAddresses = new HashSet<IPAddress>(m_maximumConnectionsPerAddressExemptAddresses);
 			return retval;
 		}
 

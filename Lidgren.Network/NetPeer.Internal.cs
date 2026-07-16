@@ -193,6 +193,9 @@ namespace Lidgren.Network
 				m_releasedIncomingMessages.Clear();
 				m_unsentUnconnectedMessages.Clear();
 				m_handshakes.Clear();
+				m_ipConnectionCounts.Clear();
+				m_ipConnectionTimes.Clear();
+				m_nextLimitDecay = 0.0;
 
 				// bind to socket
 				BindSocket(false);
@@ -313,6 +316,9 @@ namespace Lidgren.Network
 				m_connections.Clear();
 				m_connectionLookup.Clear();
 				m_handshakes.Clear();
+				m_ipConnectionCounts.Clear();
+				m_ipConnectionTimes.Clear();
+				m_nextLimitDecay = 0.0;
 
 				m_onShutdown?.Invoke();
 			}
@@ -804,10 +810,23 @@ namespace Lidgren.Network
 						return;
 					}
 
+					var ip = NormalizeIncomingConnectAddress(senderEndPoint.Address);
+
+					if (m_configuration.m_maximumPendingHandshakesPerAddress > 0)
+					{
+						var pendingCount = CountPendingHandshakesFromAddress(ip);
+						if (pendingCount >= m_configuration.m_maximumPendingHandshakesPerAddress)
+						{
+							SendConnectionRejection("Too many pending connections from your network", senderEndPoint);
+							return;
+						}
+					}
+
 					// limit concurrent connections, probably bad actors
-					var ip = senderEndPoint.Address;
 					var conCount = m_ipConnectionCounts.GetValueOrDefault(ip);
-					if (conCount >= m_configuration.MaximumIpConnections)
+					if (m_configuration.MaximumIpConnections > 0 &&
+					    !m_configuration.m_maximumConnectionsPerAddressExemptAddresses.Contains(ip) &&
+					    conCount >= m_configuration.MaximumIpConnections)
 					{
 						SendConnectionRejection("Too many connections from your network", senderEndPoint);
 						return;
@@ -818,34 +837,37 @@ namespace Lidgren.Network
 					// note that it increments even if your packet is dropped, so you have to wait off your "debt" if you are spamming the server
 					var times = m_ipConnectionTimes.GetValueOrDefault(ip);
 					var max = m_configuration.MaximumRapidConnections;
-					m_ipConnectionTimes[ip] = times + 1;
-					// With the default settings, it should be extremely rare for a legitimate player to hit this limit
-					// but it is not impossible
-					if (times >= max)
+					if (max > 0)
 					{
-						// If the offender keeps trying despite the warnings
-						// don't bother informing them and just silently drop the connection
-						if (times > max * 2)
-							return;
-
-						var waitTimeMinutes = Math.Ceiling(times * m_configuration.RapidConnectionWindow / 60 /
-						                                   m_configuration.RapidConnectionDecay);
-
-						// The player is warned multiple times before they reach the "silently dropped" state
-						// because if the player does not understand what is happening and why, they will not stop
-						// and they will just come to us for help eventually, increasing our tech support burden
-						if (m_configuration.SendConnectionRejectionReasons)
+						m_ipConnectionTimes[ip] = times + 1;
+						// With the default settings, it should be extremely rare for a legitimate player to hit this limit
+						// but it is not impossible
+						if (times >= max)
 						{
-							var text = "We have detected too many connection attempts from you in a short time, and have temporarily blocked you.\n"
-							           + "Please wait "
-							           + waitTimeMinutes
-							           + " minutes before attempting to connect to this server again.\n"
-							           + "The duration of this block will be extended if you attempt to connect again before it expired.";
+							// If the offender keeps trying despite the warnings
+							// don't bother informing them and just silently drop the connection
+							if (times > max * 2)
+								return;
 
-							SendConnectionRejection(text, senderEndPoint);
+							var waitTimeMinutes = Math.Ceiling(times * m_configuration.RapidConnectionWindow / 60 /
+							                                   m_configuration.RapidConnectionDecay);
+
+							// The player is warned multiple times before they reach the "silently dropped" state
+							// because if the player does not understand what is happening and why, they will not stop
+							// and they will just come to us for help eventually, increasing our tech support burden
+							if (m_configuration.SendConnectionRejectionReasons)
+							{
+								var text = "We have detected too many connection attempts from you in a short time, and have temporarily blocked you.\n"
+								           + "Please wait "
+								           + waitTimeMinutes
+								           + " minutes before attempting to connect to this server again.\n"
+								           + "The duration of this block will be extended if you attempt to connect again before it expired.";
+
+								SendConnectionRejection(text, senderEndPoint);
+							}
+
+							return;
 						}
-
-						return;
 					}
 
 					// Ok, start handshake!
@@ -876,11 +898,29 @@ namespace Lidgren.Network
 			SendLibrary(msg, recipient);
     }
 
+		private int CountPendingHandshakesFromAddress(IPAddress address)
+		{
+			var count = 0;
+
+			foreach (var endPoint in m_handshakes.Keys)
+			{
+				if (NormalizeIncomingConnectAddress(endPoint.Address).Equals(address))
+					count += 1;
+			}
+
+			return count;
+		}
+
+		private static IPAddress NormalizeIncomingConnectAddress(IPAddress address)
+		{
+			return NetPeerConfiguration.NormalizeAddressForConnectionLimit(address);
+		}
+
 		internal void DecrementConnectionCount(NetEndPoint endPoint)
 		{
 			lock (m_ipConnectionCounts)
 			{
-				var ip = endPoint.Address;
+				var ip = NormalizeIncomingConnectAddress(endPoint.Address);
 				if (m_ipConnectionCounts.TryGetValue(ip, out var count))
 				{
 					if (count == 1)
